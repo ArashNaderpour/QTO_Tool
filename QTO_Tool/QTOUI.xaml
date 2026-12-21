@@ -4,7 +4,7 @@
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
              xmlns:local="clr-namespace:QTO_Tool"
-             mc:Ignorable="d" Loaded="Window_Loaded"
+             mc:Ignorable="d" Loaded="Window_Loaded" Closing="Window_Closing"
              Title="QUANTITY TAKE-OFF" Width="1000" Height="850" MinHeight="600" MinWidth="1000">
 
     <Border x:Name="Container" Padding="10">
@@ -59,16 +59,21 @@
                         </Grid>
 
                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                            <Button Name="SetFloor" Content="Set Floor" Grid.Column="0" 
-                                    Grid.Row="1" HorizontalAlignment="Center" 
+                            <Button Name="SetFloor" Content="Set Floor" Grid.Column="0"
+                                    Grid.Row="1" HorizontalAlignment="Center"
                                     Margin="0 20 50 0" Width="400" Height="60"
                                     FontSize="26" Click="SetFloor_Clicked"/>
 
                             <Button Name="StartCheckup" Content="Start Checkup" Grid.Column="0"
-                                    Grid.Row="1" HorizontalAlignment="Center" 
+                                    Grid.Row="1" HorizontalAlignment="Center"
                                     Margin="50 20 0 0" Width="400" Height="60"
                                     FontSize="26" Click="StartCheckup_Clicked"/>
                         </StackPanel>
+
+                        <Button Name="RevertCheckupButton" Content="REVERT CHECKUP"
+                                HorizontalAlignment="Center" Margin="0 20 0 0"
+                                Width="400" Height="60" FontSize="26"
+                                IsEnabled="False" Click="RevertCheckup_Clicked"/>
 
                         <GroupBox Name="CheckupResults" Header="Results"
                                   Margin="10" Visibility="Hidden"

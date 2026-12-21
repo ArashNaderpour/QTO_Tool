@@ -1,4 +1,5 @@
-﻿using Rhino.Geometry;
+﻿using Rhino;
+using Rhino.Geometry;
 using Rhino.Geometry.Collections;
 using System;
 using System.Collections.Generic;
@@ -18,6 +19,7 @@ using Xbim.Ifc4.PresentationOrganizationResource;
 using Xbim.Ifc4.ProductExtension;
 using Xbim.Ifc4.ProfileResource;
 using Xbim.Ifc4.PropertyResource;
+using Xbim.Ifc4.UtilityResource;
 using Xbim.Ifc4.RepresentationResource;
 using Xbim.Ifc4.SharedBldgElements;
 using Xbim.Ifc4.StructuralElementsDomain;
@@ -41,6 +43,9 @@ namespace QTO_Tool
                 EditorsOrganisationName = "Digital Charcoal"
             };
 
+            // one export = one uniqueness scope for the deterministic GlobalIds
+            usedDeterministicGlobalIds.Clear();
+
             var model = IfcStore.Create(editor, XbimSchemaVersion.Ifc4, XbimStoreType.InMemoryModel);
 
             using (ITransaction transaction = model.BeginTransaction("Initialise Model"))
@@ -58,192 +63,141 @@ namespace QTO_Tool
         {
             using (var txn = model.BeginTransaction("Create Building"))
             {
+                // Project -> Site -> Building is the spatial decomposition most
+                // IFC viewers and model checkers expect.
+                var site = model.Instances.New<IfcSite>();
+                site.Name = "Site";
+                site.CompositionType = IfcElementCompositionEnum.ELEMENT;
+                site.ObjectPlacement = IFCMethods.CreateLocalPlacement(model, Plane.WorldXY);
+
                 var building = model.Instances.New<IfcBuilding>();
                 building.Name = name;
-
                 building.CompositionType = IfcElementCompositionEnum.ELEMENT;
-                IfcLocalPlacement localPlacement = model.Instances.New<IfcLocalPlacement>();
-                var placement = model.Instances.New<IfcAxis2Placement3D>();
-                localPlacement.RelativePlacement = placement;
-                placement.Location = model.Instances.New<IfcCartesianPoint>(p => p.SetXYZ(0, 0, 0));
+
+                IfcLocalPlacement buildingPlacement = IFCMethods.CreateLocalPlacement(model, Plane.WorldXY);
+                buildingPlacement.PlacementRelTo = site.ObjectPlacement;
+                building.ObjectPlacement = buildingPlacement;
+
                 //get the project there should only be one and it should exist
                 var project = model.Instances.OfType<IfcProject>().FirstOrDefault();
-                project?.AddBuilding(building);
+                project?.AddSite(site);
+                site.AddBuilding(building);
                 txn.Commit();
 
                 return building;
             }
         }
 
-        public static void CreateAndAddIFCElement(IfcStore model, IfcBuilding building, object templates)
+        /// <summary>
+        /// Creates one IfcBuildingStorey per floor defined in the elevation input and,
+        /// when needed, a single fallback storey for elements whose floor bucket has no
+        /// matching elevation entry (including the "-" bucket used when no elevations
+        /// were defined). Returns a lookup from every floor bucket name in use to the
+        /// storey that should contain its elements.
+        /// </summary>
+        public static Dictionary<string, IfcBuildingStorey> CreateBuildingStoreys(IfcStore model, IfcBuilding building,
+            Dictionary<double, string> floorElevations, IEnumerable<string> floorNamesInUse)
         {
-            if (templates.GetType() == typeof(QTO_Tool.AllWalls))
+            Dictionary<string, IfcBuildingStorey> storeysByFloorName = new Dictionary<string, IfcBuildingStorey>();
+
+            using (var txn = model.BeginTransaction("Create Building Storeys"))
             {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllWalls)templates).allTemplates)
+                double unitFactor = IFCMethods.GetModelUnitToMillimeterFactor();
+
+                // Elevations are dictionary keys and therefore unique, but floor names
+                // are not; a name shared by several elevations gets one storey placed
+                // at the lowest of those elevations.
+                foreach (var floorGroup in floorElevations
+                    .GroupBy(entry => entry.Value)
+                    .OrderBy(group => group.Min(entry => entry.Key)))
                 {
-                    foreach (WallTemplate wallTemplate in entry.Value)
-                    {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
-                        {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, wallTemplate);
+                    double elevationInModelUnits = floorGroup.Min(entry => entry.Key);
 
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
-                        }
-                    }
+                    storeysByFloorName[floorGroup.Key] = IFCMethods.CreateStorey(model, building,
+                        floorGroup.Key, elevationInModelUnits * unitFactor);
                 }
+
+                IfcBuildingStorey fallbackStorey = null;
+
+                foreach (string floorName in floorNamesInUse)
+                {
+                    if (storeysByFloorName.ContainsKey(floorName))
+                    {
+                        continue;
+                    }
+
+                    if (fallbackStorey == null)
+                    {
+                        fallbackStorey = IFCMethods.CreateStorey(model, building, "Unassigned", 0.0);
+                    }
+
+                    storeysByFloorName[floorName] = fallbackStorey;
+                }
+
+                txn.Commit();
             }
 
-            else if (templates.GetType() == typeof(QTO_Tool.AllBeams))
+            return storeysByFloorName;
+        }
+
+        private static IfcBuildingStorey CreateStorey(IfcStore model, IfcBuilding building, string name, double elevationInMillimeters)
+        {
+            var storey = model.Instances.New<IfcBuildingStorey>();
+            storey.Name = name;
+            storey.CompositionType = IfcElementCompositionEnum.ELEMENT;
+            storey.Elevation = new IfcLengthMeasure(elevationInMillimeters);
+
+            // The storey placement carries the elevation. Element geometry is written
+            // in absolute world coordinates and element placements are not chained to
+            // the storey, so this does not shift any geometry.
+            Plane storeyPlane = Plane.WorldXY;
+            storeyPlane.Origin = new Point3d(0, 0, elevationInMillimeters);
+
+            IfcLocalPlacement storeyPlacement = IFCMethods.CreateLocalPlacement(model, storeyPlane);
+            storeyPlacement.PlacementRelTo = building.ObjectPlacement;
+            storey.ObjectPlacement = storeyPlacement;
+
+            building.AddToSpatialDecomposition(storey);
+
+            return storey;
+        }
+
+        public static void CreateAndAddIFCElement(IfcStore model, Dictionary<string, IfcBuildingStorey> storeysByFloorName, object templates)
+        {
+            // Every concrete container (AllWalls, AllBeams, ...) derives from
+            // AllTemplates and buckets its templates by floor name, so a single
+            // loop covers all element types; ToBuildingElementIfc dispatches on
+            // the concrete template type.
+            if (!(templates is AllTemplates templateContainer))
             {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllBeams)templates).allTemplates)
-                {
-                    foreach (BeamTemplate beamTemplate in entry.Value)
-                    {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
-                        {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, beamTemplate);
-
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
-                        }
-                    }
-                }
+                throw new ArgumentException("Expected an AllTemplates-derived container.", nameof(templates));
             }
 
-            else if (templates.GetType() == typeof(QTO_Tool.AllColumns))
+            foreach (KeyValuePair<string, List<object>> entry in templateContainer.allTemplates)
             {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllColumns)templates).allTemplates)
+                IfcBuildingStorey storey;
+                if (!storeysByFloorName.TryGetValue(entry.Key, out storey))
                 {
-                    foreach (ColumnTemplate columnTemplate in entry.Value)
-                    {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
-                        {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, columnTemplate);
-
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
-                        }
-                    }
+                    throw new InvalidOperationException("No building storey was created for floor \"" + entry.Key + "\".");
                 }
-            }
 
-            else if (templates.GetType() == typeof(QTO_Tool.AllFootings))
-            {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllFootings)templates).allTemplates)
+                foreach (object template in entry.Value)
                 {
-                    foreach (FootingTemplate footingTemplate in entry.Value)
+                    //begin a transaction
+                    using (var txn = model.BeginTransaction("Add IFC Element"))
                     {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
+                        List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, template);
+
+                        if (buildingElements.Count == 0)
                         {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, footingTemplate);
-
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
+                            // Unknown template type: leave the transaction uncommitted
+                            // so it rolls back instead of writing an orphan material.
+                            continue;
                         }
-                    }
-                }
-            }
 
-            else if (templates.GetType() == typeof(QTO_Tool.AllContinousFootings))
-            {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllContinousFootings)templates).allTemplates)
-                {
-                    foreach (ContinuousFootingTemplate continousFootingTemplate in entry.Value)
-                    {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
-                        {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, continousFootingTemplate);
+                        storey.AddElement(buildingElements[0]);
 
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
-                        }
-                    }
-                }
-            }
-
-            else if (templates.GetType() == typeof(QTO_Tool.AllCurbs))
-            {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllCurbs)templates).allTemplates)
-                {
-                    foreach (CurbTemplate curbTemplate in entry.Value)
-                    {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
-                        {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, curbTemplate);
-
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
-                        }
-                    }
-                }
-            }
-
-            else if (templates.GetType() == typeof(QTO_Tool.AllSlabs))
-            {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllSlabs)templates).allTemplates)
-                {
-                    foreach (SlabTemplate slabTemplate in entry.Value)
-                    {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
-                        {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, slabTemplate);
-
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
-                        }
-                    }
-                }
-            }
-
-            else if (templates.GetType() == typeof(QTO_Tool.AllStyrofoams))
-            {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllStyrofoams)templates).allTemplates)
-                {
-                    foreach (StyrofoamTemplate styrofoamTemplate in entry.Value)
-                    {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
-                        {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, styrofoamTemplate);
-
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
-                        }
-                    }
-                }
-            }
-
-            else if (templates.GetType() == typeof(QTO_Tool.AllStairs))
-            {
-                foreach (KeyValuePair<string, List<object>> entry in ((AllStairs)templates).allTemplates)
-                {
-                    foreach (StairTemplate stairTemplate in entry.Value)
-                    {
-                        //begin a transaction
-                        using (var txn = model.BeginTransaction("Add IFC Element"))
-                        {
-                            List<IfcBuildingElement> buildingElements = IFCMethods.ToBuildingElementIfc(model, stairTemplate);
-
-                            building.AddElement(buildingElements[0]);
-
-                            txn.Commit();
-                        }
+                        txn.Commit();
                     }
                 }
             }
@@ -256,6 +210,48 @@ namespace QTO_Tool
             List<IfcBuildingElement> buildingElements = IFCMethods.CreateBuildingElements(model, template, ifcRelAssociatesMaterial);
 
             return buildingElements;
+        }
+
+        /// <summary>
+        /// Elements the running export skipped because Rhino could not mesh
+        /// their geometry. Cleared by the export click handler before the run
+        /// and shown to the user afterwards.
+        /// </summary>
+        public static readonly List<string> SkippedMeshElements = new List<string>();
+
+        /// <summary>
+        /// Meshes a template's Brep for the IFC body. Mesh.CreateFromBrep
+        /// returns null when meshing fails, and appending null throws - which
+        /// used to abort the whole export for one marginal solid. Returns null
+        /// so the caller can skip that one element; the skip is logged with
+        /// the element's identity and collected in SkippedMeshElements.
+        /// </summary>
+        private static Mesh MeshForIfcBody(Brep geometry, string elementType, string nameAbb, string id, string layerName)
+        {
+            Mesh[] meshParts = geometry == null
+                ? null
+                : Mesh.CreateFromBrep(geometry, MeshingParameters.QualityRenderMesh);
+
+            Mesh mesh = null;
+
+            if (meshParts != null && meshParts.Length > 0)
+            {
+                mesh = new Mesh();
+                mesh.Append(meshParts);
+            }
+
+            if (mesh == null || mesh.Faces.Count == 0)
+            {
+                string description = elementType + " " + nameAbb + " (" + id + ") on layer '" + layerName + "'";
+
+                SkippedMeshElements.Add(description);
+
+                Logger.Warn("IFC export: could not mesh " + description + "; the element was skipped.");
+
+                return null;
+            }
+
+            return mesh;
         }
 
         public static List<IfcBuildingElement> CreateBuildingElements(IfcStore model, object template, IfcRelAssociatesMaterial relAssociatesMaterial)
@@ -278,7 +274,13 @@ namespace QTO_Tool
 
             if (template.GetType() == typeof(QTO_Tool.WallTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((WallTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((WallTemplate)template).geometry, "Wall",
+                    ((WallTemplate)template).nameAbb, ((WallTemplate)template).id, ((WallTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -296,7 +298,13 @@ namespace QTO_Tool
             }
             else if (template.GetType() == typeof(QTO_Tool.BeamTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((BeamTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((BeamTemplate)template).geometry, "Beam",
+                    ((BeamTemplate)template).nameAbb, ((BeamTemplate)template).id, ((BeamTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -314,7 +322,13 @@ namespace QTO_Tool
             }
             else if (template.GetType() == typeof(QTO_Tool.ColumnTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((ColumnTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((ColumnTemplate)template).geometry, "Column",
+                    ((ColumnTemplate)template).nameAbb, ((ColumnTemplate)template).id, ((ColumnTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -332,7 +346,13 @@ namespace QTO_Tool
             }
             else if (template.GetType() == typeof(QTO_Tool.FootingTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((FootingTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((FootingTemplate)template).geometry, "Footing",
+                    ((FootingTemplate)template).nameAbb, ((FootingTemplate)template).id, ((FootingTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -350,7 +370,13 @@ namespace QTO_Tool
             }
             else if (template.GetType() == typeof(QTO_Tool.ContinuousFootingTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((ContinuousFootingTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((ContinuousFootingTemplate)template).geometry, "Continuous footing",
+                    ((ContinuousFootingTemplate)template).nameAbb, ((ContinuousFootingTemplate)template).id, ((ContinuousFootingTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -368,7 +394,13 @@ namespace QTO_Tool
             }
             else if (template.GetType() == typeof(QTO_Tool.CurbTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((CurbTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((CurbTemplate)template).geometry, "Curb",
+                    ((CurbTemplate)template).nameAbb, ((CurbTemplate)template).id, ((CurbTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -386,7 +418,13 @@ namespace QTO_Tool
             }
             else if (template.GetType() == typeof(QTO_Tool.SlabTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((SlabTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((SlabTemplate)template).geometry, "Slab",
+                    ((SlabTemplate)template).nameAbb, ((SlabTemplate)template).id, ((SlabTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -404,7 +442,13 @@ namespace QTO_Tool
             }
             else if (template.GetType() == typeof(QTO_Tool.StyrofoamTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((StyrofoamTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((StyrofoamTemplate)template).geometry, "Styrofoam",
+                    ((StyrofoamTemplate)template).nameAbb, ((StyrofoamTemplate)template).id, ((StyrofoamTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -422,7 +466,13 @@ namespace QTO_Tool
             }
             else if (template.GetType() == typeof(QTO_Tool.StairTemplate))
             {
-                meshGeometry.Append(Mesh.CreateFromBrep(((StairTemplate)template).geometry, MeshingParameters.QualityRenderMesh));
+                meshGeometry = MeshForIfcBody(((StairTemplate)template).geometry, "Stair",
+                    ((StairTemplate)template).nameAbb, ((StairTemplate)template).id, ((StairTemplate)template).layerName);
+
+                if (meshGeometry == null)
+                {
+                    return buildingElements;
+                }
 
                 faces = meshGeometry.Faces;
                 vertices = meshGeometry.Vertices;
@@ -440,6 +490,140 @@ namespace QTO_Tool
             }
 
             return buildingElements;
+        }
+
+        /// <summary>Derive the element's IfcGlobalId from its stable Rhino identity.
+        ///
+        /// xBIM mints a RANDOM GlobalId per element per export, so every re-export
+        /// re-identified every element and broke any 4D task or issue link built
+        /// against the previous file. The standard IFC base64 compression used here
+        /// is byte-for-byte what ifcopenshell's guid.compress() produces, so other
+        /// tools can address the same element without sharing a line of code.
+        ///
+        /// The identity is the QTO_STABLE_ID user string when present, because the
+        /// checkup re-mints every object id it rebuilds - obj.Id alone is only stable
+        /// within one checkup generation. The stamp is written at the first checkup
+        /// with the FILE id and preserved by later checkups. Objects
+        /// without a stamp (added after the checkup, or a failed stamp) fall back to
+        /// their object id.
+        ///
+        /// A stable id that another element of this export already used (copy-paste
+        /// duplicates the user string; the checkup's duplicate pass can miss locked
+        /// or hidden holders) must never become a duplicate GlobalId - that is
+        /// schema-invalid - so the second holder falls back to its object id, loudly.
+        ///
+        /// Never throws. An unusable id leaves xBIM's random one - no worse than the
+        /// previous behaviour - and says so in the log rather than silently.</summary>
+        private static readonly HashSet<string> usedDeterministicGlobalIds = new HashSet<string>(StringComparer.Ordinal);
+
+        private static void SetDeterministicGlobalId(IfcRoot element, Dictionary<string, string> attributeUserStrings, string rhinoObjectId)
+        {
+            if (element == null)
+                return;
+
+            try
+            {
+                Guid id = Guid.Empty;
+
+                string stamped;
+                bool usedStamp = attributeUserStrings != null &&
+                    attributeUserStrings.TryGetValue(Methods.StableIdKey, out stamped) &&
+                    Guid.TryParse(stamped, out id) && id != Guid.Empty;
+
+                if (!usedStamp && (!Guid.TryParse(rhinoObjectId, out id) || id == Guid.Empty))
+                {
+                    Logger.Warn("IFC: '" + rhinoObjectId + "' is not a usable Rhino object id - keeping the generated GlobalId.");
+                    return;
+                }
+
+                string candidate = IfcGloballyUniqueId.ConvertToBase64(id);
+
+                if (!usedDeterministicGlobalIds.Add(candidate))
+                {
+                    Guid fallback;
+                    if (usedStamp && Guid.TryParse(rhinoObjectId, out fallback) && fallback != Guid.Empty && fallback != id)
+                    {
+                        string second = IfcGloballyUniqueId.ConvertToBase64(fallback);
+
+                        if (usedDeterministicGlobalIds.Add(second))
+                        {
+                            Logger.Warn("IFC: stable id '" + id + "' is already used by another element of this export;" +
+                                " element " + rhinoObjectId + " was exported under its object id instead." +
+                                " Re-run Start Checkup to repair the duplicated stamps.");
+                            element.GlobalId = second;
+                            return;
+                        }
+                    }
+
+                    Logger.Warn("IFC: id '" + id + "' is already used by another element of this export and no unique" +
+                        " fallback exists - keeping the generated GlobalId for element '" + rhinoObjectId + "'.");
+                    return;
+                }
+
+                element.GlobalId = candidate;
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("IFC: could not derive a stable GlobalId from '" + rhinoObjectId + "' - " + ex.Message);
+            }
+        }
+
+        /// <summary>State the units the QTO property VALUES are actually in.
+        ///
+        /// They are not the units the IFC header declares, and that is not a schema
+        /// violation: IfcReal carries no unit, so "GROSS VOLUME = 203.57" makes no
+        /// unit claim at all. It also gives a reader no way to learn the number is
+        /// cubic yards - which it is on every ft/in model
+        /// (Methods.SetVolumeConversionFactor, SetAreaConversionFactor,
+        /// SetLengthConversionFactor). Baking the unit into the property NAME was
+        /// rejected: the name would then differ between an imperial and a metric
+        /// project and break any consumer matching on names. The units get their own
+        /// set instead, per element so it survives federation and re-export.</summary>
+        private static void AttachQtoUnitsPropertySet(IfcStore model, IfcObjectDefinition element)
+        {
+            string modelUnit = "";
+            try
+            {
+                if (RunQTO.doc != null && RunQTO.doc.IsAvailable)
+                    modelUnit = RunQTO.doc.GetUnitSystemName(true, true, true, true) ?? "";
+            }
+            catch (Exception ex)
+            {
+                Logger.Warn("IFC: could not read the model unit system for the QTO Units pset - " + ex.Message);
+            }
+
+            bool imperial = modelUnit == "ft" || modelUnit == "in";
+            string volumeUnit = imperial ? "CY" : (modelUnit.Length > 0 ? modelUnit + "3" : "model");
+            string areaUnit = modelUnit == "in" ? "ft2" : (modelUnit.Length > 0 ? modelUnit + "2" : "model");
+            string lengthUnit = modelUnit == "in" ? "ft" : (modelUnit.Length > 0 ? modelUnit : "model");
+
+            model.Instances.New<IfcRelDefinesByProperties>(rel =>
+            {
+                rel.RelatedObjects.Add(element);
+
+                rel.RelatingPropertyDefinition = model.Instances.New<IfcPropertySet>(pset =>
+                {
+                    pset.Name = "QTO Units";
+
+                    pset.HasProperties.AddRange(new[] {
+                        model.Instances.New<IfcPropertySingleValue>(p =>
+                        {
+                            p.Name = "VOLUME";
+                            p.NominalValue = new IfcText(volumeUnit);
+                        }),
+                        model.Instances.New<IfcPropertySingleValue>(p =>
+                        {
+                            p.Name = "AREA";
+                            p.NominalValue = new IfcText(areaUnit);
+                        }),
+                        model.Instances.New<IfcPropertySingleValue>(p =>
+                        {
+                            p.Name = "LENGTH";
+                            p.NominalValue = new IfcText(lengthUnit);
+                        })
+                    });
+                });
+            });
         }
 
         private static void AttachQtoAttributesPropertySet(IfcStore model, IfcObjectDefinition element, Dictionary<string, string> attributeUserStrings)
@@ -476,6 +660,7 @@ namespace QTO_Tool
         {
             var wall = model.Instances.New<IfcWall>();
             wall.Name = wallTemplate.nameAbb;
+            SetDeterministicGlobalId(wall, wallTemplate.AttributeUserStrings, wallTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -543,6 +728,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, wall, wallTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, wall);
+
             wall.PredefinedType = IfcWallTypeEnum.STANDARD;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, wall, shape, insertPlane);
@@ -554,6 +741,7 @@ namespace QTO_Tool
         {
             var beam = model.Instances.New<IfcBeam>();
             beam.Name = beamTemplate.nameAbb;
+            SetDeterministicGlobalId(beam, beamTemplate.AttributeUserStrings, beamTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -621,6 +809,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, beam, beamTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, beam);
+
             beam.PredefinedType = IfcBeamTypeEnum.BEAM;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, beam, shape, insertPlane);
@@ -632,6 +822,7 @@ namespace QTO_Tool
         {
             var column = model.Instances.New<IfcColumn>();
             column.Name = columnTemplate.nameAbb;
+            SetDeterministicGlobalId(column, columnTemplate.AttributeUserStrings, columnTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -674,6 +865,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, column, columnTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, column);
+
             column.PredefinedType = IfcColumnTypeEnum.COLUMN;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, column, shape, insertPlane);
@@ -685,6 +878,7 @@ namespace QTO_Tool
         {
             var curb = model.Instances.New<IfcWall>();
             curb.Name = curbTemplate.nameAbb;
+            SetDeterministicGlobalId(curb, curbTemplate.AttributeUserStrings, curbTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -752,6 +946,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, curb, curbTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, curb);
+
             curb.PredefinedType = IfcWallTypeEnum.STANDARD;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, curb, shape, insertPlane);
@@ -763,6 +959,7 @@ namespace QTO_Tool
         {
             var footing = model.Instances.New<IfcFooting>();
             footing.Name = footingTemplate.nameAbb;
+            SetDeterministicGlobalId(footing, footingTemplate.AttributeUserStrings, footingTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -810,6 +1007,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, footing, footingTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, footing);
+
             footing.PredefinedType = IfcFootingTypeEnum.PAD_FOOTING;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, footing, shape, insertPlane);
@@ -821,6 +1020,7 @@ namespace QTO_Tool
         {
             var continuousFooting = model.Instances.New<IfcFooting>();
             continuousFooting.Name = continuousFootingTemplate.nameAbb;
+            SetDeterministicGlobalId(continuousFooting, continuousFootingTemplate.AttributeUserStrings, continuousFootingTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -893,6 +1093,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, continuousFooting, continuousFootingTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, continuousFooting);
+
             continuousFooting.PredefinedType = IfcFootingTypeEnum.STRIP_FOOTING;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, continuousFooting, shape, insertPlane);
@@ -904,6 +1106,7 @@ namespace QTO_Tool
         {
             var slab = model.Instances.New<IfcSlab>();
             slab.Name = slabTemplate.nameAbb;
+            SetDeterministicGlobalId(slab, slabTemplate.AttributeUserStrings, slabTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -966,6 +1169,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, slab, slabTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, slab);
+
             slab.PredefinedType = IfcSlabTypeEnum.FLOOR;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, slab, shape, insertPlane);
@@ -977,6 +1182,7 @@ namespace QTO_Tool
         {
             var styrofoam = model.Instances.New<IfcSlab>();
             styrofoam.Name = styrofoamTemplate.nameAbb;
+            SetDeterministicGlobalId(styrofoam, styrofoamTemplate.AttributeUserStrings, styrofoamTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -1009,6 +1215,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, styrofoam, styrofoamTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, styrofoam);
+
             styrofoam.PredefinedType = IfcSlabTypeEnum.NOTDEFINED;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, styrofoam, shape, insertPlane);
@@ -1020,6 +1228,7 @@ namespace QTO_Tool
         {
             var stair = model.Instances.New<IfcStair>();
             stair.Name = stairTemplate.nameAbb;
+            SetDeterministicGlobalId(stair, stairTemplate.AttributeUserStrings, stairTemplate.id);
 
             //set a few basic properties
             model.Instances.New<IfcRelDefinesByProperties>(rel =>
@@ -1077,6 +1286,8 @@ namespace QTO_Tool
 
             AttachQtoAttributesPropertySet(model, stair, stairTemplate.AttributeUserStrings);
 
+            AttachQtoUnitsPropertySet(model, stair);
+
             stair.PredefinedType = IfcStairTypeEnum.NOTDEFINED;
 
             IFCMethods.ApplyRepresentationAndPlacement(model, stair, shape, insertPlane);
@@ -1084,47 +1295,27 @@ namespace QTO_Tool
             return stair;
         }
 
+        /// <summary>
+        /// Scale factor from the active document's unit system to millimeters.
+        /// The IFC model is initialized with SI units and a millimeter length
+        /// unit, so all exported coordinates and elevations must use it.
+        /// </summary>
+        public static double GetModelUnitToMillimeterFactor()
+        {
+            return RhinoMath.UnitScale(RunQTO.doc.ModelUnitSystem, UnitSystem.Millimeters);
+        }
+
         public static List<IfcCartesianPoint> VerticesToIfcCartesianPoints(IfcStore model, MeshVertexList vertices)
         {
             List<IfcCartesianPoint> ifcCartesianPoints = new List<IfcCartesianPoint>();
 
-            double x = 0;
-            double y = 0;
-            double z = 0;
+            double unitFactor = IFCMethods.GetModelUnitToMillimeterFactor();
 
             foreach (var vertex in vertices)
             {
                 IfcCartesianPoint currentVertex = model.Instances.New<IfcCartesianPoint>();
 
-                if (RunQTO.doc.GetUnitSystemName(true, true, true, true) == "mm")
-                {
-                    x = (double)vertex.X;
-                    y = (double)vertex.Y;
-                    z = (double)vertex.Z;
-                }
-
-                else if (RunQTO.doc.GetUnitSystemName(true, true, true, true) == "ft")
-                {
-                    x = (double)vertex.X * 304.8;
-                    y = (double)vertex.Y * 304.8;
-                    z = (double)vertex.Z * 304.8;
-                }
-
-                else if (RunQTO.doc.GetUnitSystemName(true, true, true, true) == "in")
-                {
-                    x = (double)vertex.X * 25.4;
-                    y = (double)vertex.Y * 25.4;
-                    z = (double)vertex.Z * 25.4;
-                }
-
-                else if (RunQTO.doc.GetUnitSystemName(true, true, true, true) == "m")
-                {
-                    x = (double)vertex.X * 1000;
-                    y = (double)vertex.Y * 1000;
-                    z = (double)vertex.Z * 1000;
-                }
-
-                currentVertex.SetXYZ(x, y, z);
+                currentVertex.SetXYZ(vertex.X * unitFactor, vertex.Y * unitFactor, vertex.Z * unitFactor);
 
                 ifcCartesianPoints.Add(currentVertex);
             }
