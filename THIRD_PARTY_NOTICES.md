@@ -1,6 +1,8 @@
 # Third-party notices
 
-Parts of this repository were ported from [SeanZhao1201/SEA_VDC_QTO](https://github.com/SeanZhao1201/SEA_VDC_QTO), a fork of QTO_Tool, under the following license:
+Parts of this repository were ported from [SeanZhao1201/SEA_VDC_QTO](https://github.com/SeanZhao1201/SEA_VDC_QTO), a fork of QTO_Tool. The license below covers only the changes made in that fork. The original QTO_Tool code is the work of [ArashNaderpour](https://github.com/ArashNaderpour) and was not licensed by the fork, whatever the copyright line below says.
+
+License of the fork's changes:
 
 ```
 MIT License
